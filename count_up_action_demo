@@ -1,0 +1,226 @@
+cd ~/ros2_ws/src
+mkdir -p count_action_demo/action
+mkdir -p count_action_demo/scripts
+gedit count_action_demo/action/CountUp.action
+int32 target_num
+---
+int32 final_count
+---
+int32 current_progress
+gedit count_action_demo/package.xml
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>count_action_demo</name>
+  <version>0.0.0</version>
+  <description>ROS2 Action计数器任务2</description>
+  <maintainer email="stu@todo.com">stu</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_python</buildtool_depend>
+  <buildtool_depend>rosidl_default_generators</buildtool_depend>
+
+  <depend>rclpy</depend>
+  <depend>rosidl_default_runtime</depend>
+
+  <action_files>
+    <action>CountUp.action</action>
+  </action_files>
+
+  <member_of_group>rosidl_interface_packages</member_of_group>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
+gedit count_action_demo/CMakeLists.txt
+cmake_minimum_required(VERSION 3.8)
+project(count_action_demo)
+
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+find_package(ament_cmake REQUIRED)
+find_package(rclpy REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
+
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "action/CountUp.action"
+)
+
+ament_python_install_package(${PROJECT_NAME})
+
+install(PROGRAMS
+  scripts/count_server.py
+  scripts/count_client.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
+ament_package()
+gedit count_action_demo/scripts/count_server.py
+#!/usr/bin/env python3
+import rclpy
+from rclpy.action import ActionServer, GoalResponse, CancelResponse
+from rclpy.node import Node
+from count_action_demo.action import CountUp
+import time
+
+
+class CountUpServer(Node):
+    def __init__(self):
+        super().__init__("count_up_server")
+
+        self._action_server = ActionServer(
+            self,
+            CountUp,
+            "/count_up",
+            execute_callback=self.execute_callback,
+            goal_callback=self.goal_callback,
+            cancel_callback=self.cancel_callback
+        )
+        self.get_logger().info("Action服务已经启动, /count_up")
+
+    def goal_callback(self, goal_request):
+        target = goal_request.target_num
+        if target > 0:
+            self.get_logger().info(f"收到目标 {target} 接受任务")
+            return GoalResponse.ACCEPT
+        else:
+            self.get_logger().warn(f"非法目标 {target}，拒绝！必须大于0")
+            return GoalResponse.REJECT
+
+    def cancel_callback(self, goal_handle):
+        self.get_logger().info("收到客户端取消请求，允许取消")
+        return CancelResponse.ACCEPT
+
+    def execute_callback(self, goal_handle):
+        target = goal_handle.request.target_num
+        current = 1
+        feedback = CountUp.Feedback()
+
+        while current <= target:
+            if goal_handle.is_cancel_requested:
+                goal_handle.canceled()
+                self.get_logger().info(f"任务被取消，当前计数 {current}")
+                res = CountUp.Result()
+                res.final_count = current
+                return res
+
+            feedback.current_progress = current
+            goal_handle.publish_feedback(feedback)
+            self.get_logger().info(f"反馈进度 current = {current}")
+
+            current += 1
+            time.sleep(1)
+
+        goal_handle.succeed()
+        result = CountUp.Result()
+        result.final_count = target
+        self.get_logger().info(f"计数正常完成，结果 {target}")
+        return result
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    server_node = CountUpServer()
+    rclpy.spin(server_node)
+    server_node.destroy_node()
+    rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
+gedit count_action_demo/scripts/count_client.py
+#!/usr/bin/env python3
+import rclpy
+from rclpy.action import ActionClient
+from rclpy.node import Node
+import sys
+from count_action_demo.action import CountUp
+
+
+class CountUpClient(Node):
+    def __init__(self):
+        super().__init__("count_up_client")
+        self._action_client = ActionClient(self, CountUp, "/count_up")
+        self.feedback_count = 0
+
+    def send_goal(self, target):
+        if not self._action_client.wait_for_server(timeout_sec=5.0):
+            self.get_logger().error("找不到Action服务端！")
+            return
+
+        goal = CountUp.Goal()
+        goal.target_num = target
+        self.get_logger().info(f"发送目标数字 {target}")
+
+        future = self._action_client.send_goal_async(
+            goal,
+            feedback_callback=self.feedback_cb
+        )
+        future.add_done_callback(self.goal_response_cb)
+
+    def goal_response_cb(self, future):
+        goal_handle = future.result()
+        if not goal_handle.accepted:
+            self.get_logger().info(">>> 目标被 REJECTED（拒绝）")
+            return
+        self.get_logger().info(">>> 目标 ACCEPTED（已接受）")
+
+        res_future = goal_handle.get_result_async()
+        res_future.add_done_callback(self.result_cb)
+
+    def feedback_cb(self, feedback_msg):
+        prog = feedback_msg.feedback.current_progress
+        self.feedback_count += 1
+        self.get_logger().info(f"收到反馈：current_progress = {prog}")
+
+        if self.feedback_count == 3:
+            self.get_logger().info("==== 收到第3次反馈，主动发起取消 ====")
+            gh = feedback_msg.goal_handle
+            gh.cancel_goal_async()
+
+    def result_cb(self, future):
+        wrap = future.result()
+        status = wrap.status
+        res = wrap.result
+
+        self.get_logger().info("\n========任务结束========")
+        if status == 2:
+            self.get_logger().info(f"状态: CANCELED ,实际计数 = {res.final_count}")
+        elif status ==4:
+            self.get_logger().info(f"状态: SUCCEEDED ,最终计数 = {res.final_count}")
+        else:
+            self.get_logger().info(f"其他状态码 {status}, final={res.final_count}")
+
+        rclpy.shutdown()
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    cli = CountUpClient()
+    if len(sys.argv) < 2:
+        cli.get_logger().error("用法：ros2 run count_action_demo count_client.py 数字")
+        return
+    t = int(sys.argv[1])
+    cli.send_goal(t)
+    rclpy.spin(cli)
+    cli.destroy_node()
+
+
+if __name__ == "__main__":
+    main()
+cd ~/ros2_ws/src/count_action_demo/scripts
+chmod +x count_server.py count_client.py
+cd ~/ros2_ws
+colcon build --packages-select count_action_demo
+source install/setup.bash
+cd ~/ros2_ws
+source install/setup.bash
+ros2 run count_action_demo count_server.py
+cd ~/ros2_ws
+source install/setup.bash
+ros2 run count_action_demo count_client.py  4
+ros2 run count_action_demo count_client.py  -3
+ros2 run count_action_demo count_client.py  10
